@@ -11,6 +11,7 @@ interface TelegramConfig {
 	botToken?: string;
 	botUsername?: string;
 	botId?: number;
+	acknowledge?: boolean; // show instant ack message, tool status, and reactions (default true)
 	allowedUserId?: number;
 	lastUpdateId?: number;
 }
@@ -130,7 +131,10 @@ interface PendingTelegramTurn {
 	historyText: string;
 }
 
-type ActiveTelegramTurn = PendingTelegramTurn;
+interface ActiveTelegramTurn extends PendingTelegramTurn {
+	ackMessageId?: number;
+	lastAckStatus?: string;
+}
 
 interface QueuedAttachment {
 	path: string;
@@ -329,6 +333,26 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		ctx.ui.setStatus("telegram", `${label} ${theme.fg("success", "connected")}`);
+	}
+
+	async function setTelegramReaction(chatId, messageId, emoji) {
+		if (!config.botToken) return;
+		try {
+			await fetch("https://api.telegram.org/bot" + config.botToken + "/setMessageReaction", {
+				method: "POST", headers: { "content-type": "application/json" },
+				body: JSON.stringify({ chat_id: chatId, message_id: messageId, reaction: [{ "type": "emoji", emoji }] })
+			});
+		} catch { /* silently fail: reaction permission may be missing */ }
+	}
+
+	async function deleteTelegramMessage(chatId, messageId) {
+		try { await fetch("https://api.telegram.org/bot" + config.botToken + "/deleteMessage", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: chatId, message_id: messageId }) }); } catch {} }
+
+	async function editTelegramMessage(chatId, messageId, text) {
+		try {
+			const r = await fetch("https://api.telegram.org/bot" + config.botToken + "/editMessageText", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: chatId, message_id: messageId, text }) });
+			const d = await r.json(); return d.ok;
+		} catch { return false; }
 	}
 
 	async function callTelegram<TResponse>(
@@ -658,6 +682,9 @@ export default function (pi: ExtensionAPI) {
 			await writeConfig(config);
 			ctx.ui.notify(`Telegram bot connected: @${config.botUsername ?? "unknown"}`, "info");
 			ctx.ui.notify("Send /start to your bot in Telegram to pair this extension with your account.", "info");
+			const ackInput = await ctx.ui.input("Show acknowledgements and reactions? (true/false, default true)", "");
+			config = { ...config, acknowledge: ackInput === "false" ? false : (config.acknowledge !== undefined ? config.acknowledge : true) };
+			await writeConfig(config);
 			await startPolling(ctx);
 			updateStatus(ctx);
 		} finally {
@@ -824,7 +851,7 @@ export default function (pi: ExtensionAPI) {
 			await sendTextReply(
 				firstMessage.chat.id,
 				firstMessage.message_id,
-				`Send me a message and I will forward it to pi. Commands: /status, /compact, stop.`,
+				`Send me a message and I will forward it to pi. I will acknowledge receipt and show tool progress. Commands: /status, /compact, stop.`,
 			);
 			if (config.allowedUserId === undefined && firstMessage.from) {
 				config.allowedUserId = firstMessage.from.id;
@@ -838,6 +865,12 @@ export default function (pi: ExtensionAPI) {
 		preserveQueuedTurnsAsHistory = false;
 		const turn = await createTelegramTurn(messages, historyTurns);
 		queuedTelegramTurns.push(turn);
+		if (config.acknowledge) {
+			const ackText = ctx.isIdle() ? "Received, thinking..." : "Received, queued and waiting.";
+			const ackReply = await sendTextReply(turn.chatId, turn.replyToMessageId, ackText);
+			if (ackReply !== undefined) turn.ackMessageId = ackReply;
+			void setTelegramReaction(turn.chatId, turn.replyToMessageId, "👀");
+		}
 		if (ctx.isIdle()) {
 			startTypingLoop(ctx, turn.chatId);
 			updateStatus(ctx);
@@ -978,6 +1011,15 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	pi.on("tool_call", async (event) => {
+		if (!activeTelegramTurn || !activeTelegramTurn.ackMessageId) return;
+		const status = "🔧 Running: " + event.toolName;
+		if (activeTelegramTurn.lastAckStatus !== status) {
+			const ok = await editTelegramMessage(activeTelegramTurn.chatId, activeTelegramTurn.ackMessageId, status);
+			if (ok) activeTelegramTurn.lastAckStatus = status;
+		}
+	});
+
 	pi.registerCommand("telegram-setup", {
 		description: "Configure Telegram bot token",
 		handler: async (_args, ctx) => {
@@ -1057,7 +1099,6 @@ export default function (pi: ExtensionAPI) {
 			if (nextTurn) {
 				activeTelegramTurn = { ...nextTurn };
 				previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", pendingText: "", lastSentText: "" };
-				startTypingLoop(ctx);
 			}
 		}
 		updateStatus(ctx);
@@ -1083,19 +1124,24 @@ export default function (pi: ExtensionAPI) {
 	pi.on("agent_end", async (event, ctx) => {
 		const turn = activeTelegramTurn;
 		currentAbort = undefined;
-		stopTypingLoop();
 		activeTelegramTurn = undefined;
+		stopTypingLoop();
 		updateStatus(ctx);
 		if (!turn) return;
 
 		const assistant = extractAssistantText(event.messages);
 		if (assistant.stopReason === "aborted") {
 			await clearPreview(turn.chatId);
+			if (turn.ackMessageId) await editTelegramMessage(turn.chatId, turn.ackMessageId, "Processing aborted.");
+			await setTelegramReaction(turn.chatId, turn.replyToMessageId, "❌");
 			return;
 		}
 		if (assistant.stopReason === "error") {
 			await clearPreview(turn.chatId);
-			await sendTextReply(turn.chatId, turn.replyToMessageId, assistant.errorMessage || "Telegram bridge: pi failed while processing the request.");
+			const errMsg = assistant.errorMessage || "Processing failed.";
+			if (turn.ackMessageId) await editTelegramMessage(turn.chatId, turn.ackMessageId, "❌ " + errMsg);
+			else await sendTextReply(turn.chatId, turn.replyToMessageId, "❌ " + errMsg);
+			await setTelegramReaction(turn.chatId, turn.replyToMessageId, "❌");
 			return;
 		}
 
@@ -1104,6 +1150,9 @@ export default function (pi: ExtensionAPI) {
 			previewState.pendingText = finalText ?? previewState.pendingText;
 		}
 
+		// Delete status message before final answer appears
+		if (turn.ackMessageId) await deleteTelegramMessage(turn.chatId, turn.ackMessageId);
+		await setTelegramReaction(turn.chatId, turn.replyToMessageId, "✅");
 		if (finalText && finalText.length <= MAX_MESSAGE_LENGTH) {
 			const finalized = await finalizePreview(turn.chatId);
 			if (!finalized && turn.queuedAttachments.length > 0 && !finalText) {
